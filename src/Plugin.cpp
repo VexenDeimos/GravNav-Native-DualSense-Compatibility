@@ -11,7 +11,7 @@
 #include <stdarg.h>
 #include <wchar.h>
 #include "Render.h"
-#include "GravNav201.h"
+#include "Supported.h"
 #include "Controls.h"
 
 namespace grav {
@@ -35,8 +35,10 @@ namespace {
 wchar_t logFile[1024]{};
 SRWLOCK logLock=SRWLOCK_INIT;
 uint8_t* base=nullptr;
+// Assigned once before the first route is installed. Never guess a layout.
+const Profile* activeBuild=nullptr;
 Tasks* tasks=nullptr;
-constexpr char marker[]="GravNav DualSense Compatibility v1.0.0";
+constexpr char marker[]="GravNav DualSense Compatibility v1.0.1";
 constexpr char action[]="GravNav.ToggleMenu";
 using EdgeRead=uint32_t(*)(const char*);
 using EdgeBlock=const char*(*)();
@@ -84,50 +86,47 @@ template<class Fn> Fn api(HMODULE mod,const char* name) {
     Fn out=nullptr; static_assert(sizeof(out)==sizeof(p)); memcpy(&out,&p,sizeof(out)); return out;
 }
 
-bool fileMatches(HMODULE module) {
+const Profile* identifyBuild(HMODULE module) {
     wchar_t path[2048]{};
     DWORD n=GetModuleFileNameW(module,path,2048);
-    if(!n || n>=2048) return false;
+    if(!n || n>=2048) return nullptr;
     HANDLE file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
                              FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
-    if(file==INVALID_HANDLE_VALUE) return false;
+    if(file==INVALID_HANDLE_VALUE) return nullptr;
     LARGE_INTEGER size{};
     BCRYPT_ALG_HANDLE provider=nullptr;
     BCRYPT_HASH_HANDLE hash=nullptr;
     BYTE block[16384],digest[32]{};
-    constexpr BYTE expected[]={
-        0x4e,0xa1,0x86,0xda,0x69,0x0a,0xe5,0x3d,0x3a,0x1c,0xae,0x02,0xbd,0xf7,0xe3,0x0b,
-        0x38,0x01,0xe3,0x27,0x5d,0x84,0x3f,0x38,0x1b,0xc3,0x2b,0x97,0xe7,0xf0,0x80,0x12};
-    bool ok=GetFileSizeEx(file,&size) && size.QuadPart==v201::fileSize &&
+    bool knownSize=false;
+    if(GetFileSizeEx(file,&size)) {
+        for(const auto* candidate:supported)
+            if(size.QuadPart==candidate->fileSize) knownSize=true;
+    }
+    bool ok=knownSize &&
         BCryptOpenAlgorithmProvider(&provider,BCRYPT_SHA256_ALGORITHM,nullptr,0)>=0 &&
         BCryptCreateHash(provider,&hash,nullptr,0,nullptr,0,0)>=0;
     DWORD total=0;
-    while(ok && total<v201::fileSize) {
+    while(ok && total<size.QuadPart) {
         DWORD bytes=0;
         ok=ReadFile(file,block,sizeof(block),&bytes,nullptr) && bytes && BCryptHashData(hash,block,bytes,0)>=0;
         total+=bytes;
     }
-    ok=ok && total==v201::fileSize && BCryptFinishHash(hash,digest,32,0)>=0 &&
-        memcmp(digest,expected,sizeof(expected))==0;
+    ok=ok && total==size.QuadPart && BCryptFinishHash(hash,digest,32,0)>=0;
     if(hash) BCryptDestroyHash(hash);
     if(provider) BCryptCloseAlgorithmProvider(provider,0);
     CloseHandle(file);
-    return ok;
+    return ok ? matchBuild(total,digest) : nullptr;
 }
 bool imageMatches(HMODULE module) {
     const auto* dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     if(dos->e_magic!=IMAGE_DOS_SIGNATURE || dos->e_lfanew<0 || dos->e_lfanew>0x800) return false;
     const auto* nt=reinterpret_cast<const IMAGE_NT_HEADERS64*>(base+dos->e_lfanew);
     if(nt->Signature!=IMAGE_NT_SIGNATURE || nt->FileHeader.Machine!=IMAGE_FILE_MACHINE_AMD64 ||
-       nt->FileHeader.TimeDateStamp!=v201::stamp || nt->OptionalHeader.SizeOfImage!=v201::imageSize) return false;
+       nt->FileHeader.TimeDateStamp!=activeBuild->stamp || nt->OptionalHeader.SizeOfImage!=activeBuild->imageSize) return false;
     const auto* ver=api<const PluginInfo*>(module,"SFSEPlugin_Version");
-    if(reinterpret_cast<const uint8_t*>(ver)!=base+0x234410 || ver->dataVersion!=1 ||
-       ver->version!=0x02000010 || ver->runtimes[0]!=runtime || memcmp(ver->name,"GravNav",8)!=0) return false;
-    for(const auto& f:v201::functions)
-        if(memcmp(base+f.rva,&f.start,sizeof(f.start))!=0) return false;
-    for(const auto& c:v201::calls)
-        if(!v201::expected(base+c.at,c)) return false;
-    return true;
+    if(reinterpret_cast<const uint8_t*>(ver)!=base+activeBuild->versionRva || ver->dataVersion!=1 ||
+       ver->version!=activeBuild->versionValue || ver->runtimes[0]!=runtime || memcmp(ver->name,"GravNav",8)!=0) return false;
+    return routesMatch(*activeBuild,base,nt->OptionalHeader.SizeOfImage);
 }
 
 // Read the active controller type only. No device is opened and the patch
@@ -156,26 +155,26 @@ PadKind detectController() {
             return PadKind::PlayStation;
     }
     uint32_t platform=0;
-    memcpy(&platform,base+v201::platform,sizeof(platform));
-    if(platform==3 || ((platform==1 || platform==2) && memcmp(base+v201::prefix,"PSN_",4)==0))
+    memcpy(&platform,base+activeBuild->platform,sizeof(platform));
+    if(platform==3 || ((platform==1 || platform==2) && memcmp(base+activeBuild->prefix,"PSN_",4)==0))
         return PadKind::PlayStation;
     return PadKind::Unknown;
 }
 bool isPS() {return layout.ps || edgePresentation;}
 
 uint32_t physicalCount(uint32_t id) {
-    return native<uint32_t(*)(uint32_t)>(v201::readCount)(id);
+    return native<uint32_t(*)(uint32_t)>(activeBuild->readCount)(id);
 }
 uint32_t presses(uint32_t button) {
     return layout.count(button,physicalCount);
 }
 bool down(uint32_t button) {
-    return native<bool(*)(uint32_t)>(v201::readDown)(padCode(button,layout.ps));
+    return native<bool(*)(uint32_t)>(activeBuild->readDown)(padCode(button,layout.ps));
 }
 void capture(uint32_t mask) {
     layout.capture=mask;
     const uint32_t translated=padMask(mask,layout.ps);
-    native<void(*)(uint32_t)>(v201::setMask)(translated);
+    native<void(*)(uint32_t)>(activeBuild->setMask)(translated);
     static unsigned reports=0;
     if(reports<10) {
         ++reports;
@@ -198,22 +197,22 @@ struct NativePainter {
     int align;
     bool fit;
     double original() const {
-        return native<Text>(v201::drawText)(painter,source,x0,y0,width,size,color,align,fit);
+        return native<Text>(activeBuild->drawText)(painter,source,x0,y0,width,size,color,align,fit);
     }
     double text(View textValue,double x,double y,double w) const {
         const auto label=Label::borrow(textValue);
-        return native<Text>(v201::drawText)(painter,&label,x,y,w,size,color,align,fit);
+        return native<Text>(activeBuild->drawText)(painter,&label,x,y,w,size,color,align,fit);
     }
     View translate(View en) const {
         View out{};
-        native<View*(*)(View*,const View*)>(v201::translate)(&out,&en);
+        native<View*(*)(View*,const View*)>(activeBuild->translate)(&out,&en);
         return out;
     }
     void symbol(Prompt id,double x,double y,double radius) const {
-        auto ink=native<uint32_t(*)(uint32_t)>(v201::ink);
-        auto style=native<void(*)(void*,double,uint32_t,double)>(v201::style);
-        auto segment=native<void(*)(void*,double,double,double,double)>(v201::line);
-        auto invoke=native<bool(*)(void*,const char*,void*,const void*,size_t)>(v201::invoke);
+        auto ink=native<uint32_t(*)(uint32_t)>(activeBuild->ink);
+        auto style=native<void(*)(void*,double,uint32_t,double)>(activeBuild->style);
+        auto segment=native<void(*)(void*,double,double,double,double)>(activeBuild->line);
+        auto invoke=native<bool(*)(void*,const char*,void*,const void*,size_t)>(activeBuild->invoke);
         style(painter,1.55,ink(color),1.0);
         shape(id,x,y,radius,[&](double x1,double y1,double x2,double y2){segment(painter,x1,y1,x2,y2);});
         // Match GravNav's Painter::NoLine before the surrounding SoftFrame.
@@ -224,7 +223,7 @@ struct NativePainter {
 template<Field field>
 double draw(void* p,const Label* label,double x,double y,double w,double size,uint32_t color,int align,bool fit) {
     NativePainter painter{p,label,x,y,w,size,color,align,fit};
-    if (!base[v201::padHints] || !InterlockedCompareExchange(&ready,0,0)) return painter.original();
+    if (!base[activeBuild->padHints] || !InterlockedCompareExchange(&ready,0,0)) return painter.original();
     const auto view=label->view();
     auto kind=identify(view,true,true,field==Field::Sentence);
     if(kind==Prompt::Original) return painter.original();
@@ -238,8 +237,8 @@ double draw(void* p,const Label* label,double x,double y,double w,double size,ui
 Label* favoriteName(Label* storage) {
     // GravNav formats both the empty Favorites page and the row hint with
     // this short key name. Its footer uses the same name for the square icon.
-    auto* value=native<Label*(*)(Label*)>(v201::favLabel)(storage);
-    if(InterlockedCompareExchange(&ready,0,0) && base[v201::padHints] && value && value->capacity==15 &&
+    auto* value=native<Label*(*)(Label*)>(activeBuild->favLabel)(storage);
+    if(InterlockedCompareExchange(&ready,0,0) && base[activeBuild->padHints] && value && value->capacity==15 &&
        eq(value->view(),"X") && isPS()) {
         memcpy(value->storage.buf,"Square",7);
         value->length=6;
@@ -273,7 +272,7 @@ GameTick tick;
 // GravNav serializes the UI update. Snapshot and discard on each pass, even
 // when the ship HUD is blocked and it will never query the gamepad shortcut.
 void* startFrame(void* mouse) {
-    void* result=native<void*(*)(void*)>(v201::frameInput)(mouse);
+    void* result=native<void*(*)(void*)>(activeBuild->frameInput)(mouse);
     framePress=static_cast<uint64_t>(InterlockedExchange64(&pending,0));
     frameThread=GetCurrentThreadId();
     edgePresentation=false;
@@ -282,7 +281,7 @@ void* startFrame(void* mouse) {
 }
 bool padHold(uint32_t button,float seconds) {
     const auto id=padCode(button,layout.ps);
-    const bool physical=native<bool(*)(uint32_t,float)>(v201::takeHold)(id,seconds);
+    const bool physical=native<bool(*)(uint32_t,float)>(activeBuild->takeHold)(id,seconds);
     static unsigned reports=0;
     if(physical && reports<8) {
         ++reports;
@@ -294,9 +293,9 @@ bool padHold(uint32_t button,float seconds) {
     // The mapped Edge press is a controller event. Set only GravNav's last
     // input flag, leaving physical button state and the repair tap untouched.
 #ifdef _MSC_VER
-    _InterlockedExchange8(reinterpret_cast<volatile char*>(base+v201::usingPad),1);
+    _InterlockedExchange8(reinterpret_cast<volatile char*>(base+activeBuild->usingPad),1);
 #else
-    __atomic_store_n(base+v201::usingPad,static_cast<uint8_t>(1),__ATOMIC_SEQ_CST);
+    __atomic_store_n(base+activeBuild->usingPad,static_cast<uint8_t>(1),__ATOMIC_SEQ_CST);
 #endif
     edgePresentation=true;
     refreshLayout(PadKind::PlayStation);
@@ -309,7 +308,7 @@ bool padHold(uint32_t button,float seconds) {
 // Windows can load the two SFSE plugins farther apart than a direct
 // x64 relative call can reach. Reserve just one nearby page for the nine
 // fixed routes of this build. Never repurpose bytes in either DLL.
-v201::Relay* nearbyPage(uintptr_t module) {
+Relay* nearbyPage(uintptr_t module) {
     SYSTEM_INFO info{};
     GetSystemInfo(&info);
     const uintptr_t step=info.dwAllocationGranularity;
@@ -319,7 +318,7 @@ v201::Relay* nearbyPage(uintptr_t module) {
     constexpr uintptr_t radius=0x7f000000u;
     const uintptr_t first=module>low+radius ? module-radius : low;
     const uintptr_t last=module+radius<high ? module+radius : high;
-    auto find=[&](uintptr_t begin,uintptr_t end)->v201::Relay*{
+    auto find=[&](uintptr_t begin,uintptr_t end)->Relay*{
         uintptr_t where=(begin+step-1)&~(step-1);
         while(where<end && end-where>=4096) {
             MEMORY_BASIC_INFORMATION region{};
@@ -328,20 +327,20 @@ v201::Relay* nearbyPage(uintptr_t module) {
             if(next<=where) break;
             if(region.State==MEM_FREE && next-where>=4096) {
                 void* p=VirtualAlloc(reinterpret_cast<void*>(where),4096,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
-                if(p) return static_cast<v201::Relay*>(p);
+                if(p) return static_cast<Relay*>(p);
             }
             where=(next+step-1)&~(step-1);
         }
         return nullptr;
     };
-    if(auto* page=find(module+v201::imageSize,last)) return page;
+    if(auto* page=find(module+activeBuild->imageSize,last)) return page;
     return find(first,module);
 }
 
 // All targets and branch instructions are validated as a set before
 // changing page protections. The relay is executable only after it is sealed.
 bool connect() {
-    using namespace v201;
+    const auto& calls=activeBuild->calls;
     const uintptr_t targets[Count]={
         reinterpret_cast<uintptr_t>(&draw<Field::Key>),
         reinterpret_cast<uintptr_t>(&draw<Field::Card>),
@@ -372,7 +371,7 @@ bool connect() {
     }
     const auto module=reinterpret_cast<uintptr_t>(base);
     Relay* relay=nullptr;
-    if(!plan(module,targets,offset)) {
+    if(!plan(*activeBuild,module,targets,offset)) {
         relay=nearbyPage(module);
         if(!relay) {report("Direct calls out of range. No nearby page available.");return false;}
         uintptr_t local[Count]{};
@@ -381,7 +380,7 @@ bool connect() {
             local[k]=reinterpret_cast<uintptr_t>(&relay[k]);
         }
         DWORD old=0;
-        if(!plan(module,local,offset) || !VirtualProtect(relay,4096,PAGE_EXECUTE_READ,&old) ||
+        if(!plan(*activeBuild,module,local,offset) || !VirtualProtect(relay,4096,PAGE_EXECUTE_READ,&old) ||
            !FlushInstructionCache(GetCurrentProcess(),relay,4096)) {
             report("Unable to prepare nearby routes. Windows error %lu.",GetLastError());
             VirtualFree(relay,0,MEM_RELEASE);
@@ -423,8 +422,9 @@ void install() {
     const HMODULE grav=GetModuleHandleW(L"GravNav.dll");
     if(!grav) {report("Inactive: GravNav.dll is not loaded."); return;}
     base=reinterpret_cast<uint8_t*>(grav);
-    if(!fileMatches(grav)) {report("Inactive: expected the original GravNav 2.0.1 DLL (SHA256 mismatch or file unreadable).");return;}
-    if(!imageMatches(grav)) {report("Inactive: GravNav image, renderer or input calls differ from 2.0.1.");return;}
+    activeBuild=identifyBuild(grav);
+    if(!activeBuild) {report("Inactive: expected the original GravNav 2.1.0 or 2.0.1 DLL (SHA256 mismatch or file unreadable).");return;}
+    if(!imageMatches(grav)) {report("Inactive: GravNav image, renderer or input calls differ from %s.",activeBuild->version);return;}
     HMODULE pinned=nullptr;
     if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
                 reinterpret_cast<LPCWSTR>(&logFile),&pinned)) {
@@ -442,7 +442,7 @@ void install() {
         registered=true;
         tasks->permanent(&tick);
     }
-    report("READY | GravNav 2.0.1 | controls and PS prompts installed | Edge: %s",registered?"GravNav / Toggle GravNav":"unavailable (physical controls enabled)");
+    report("READY | GravNav %s | controls and PS prompts installed | Edge: %s",activeBuild->version,registered?"GravNav / Toggle GravNav":"unavailable (physical controls enabled)");
 }
 void onMessage(Message* msg) {
     static volatile LONG installed=0;
@@ -451,7 +451,7 @@ void onMessage(Message* msg) {
 }
 }
 extern "C" __declspec(dllexport) const grav::PluginInfo SFSEPlugin_Version={
-    1,0x01000000u,"GravNav_DualSenseCompatibility","VexenDeimos",0,0,{grav::runtime},0,0,0
+    1,0x01000010u,"GravNav_DualSenseCompatibility","VexenDeimos",0,0,{grav::runtime},0,0,0
 };
 extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const grav::LoadInterface* sfse) {
     using namespace grav;

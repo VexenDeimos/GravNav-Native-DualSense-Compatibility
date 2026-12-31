@@ -1,9 +1,10 @@
 // Portable C++17 regression tests. The only inputs are the patch's own headers.
 #include "../src/Render.h"
-#include "../src/GravNav201.h"
+#include "../src/Supported.h"
 
 #include "../src/Controls.h"
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -115,10 +116,10 @@ void unchanged(const char* label, Field field, bool pad, bool ps, double w = 140
 
 void keyFields()
 {
-    struct Binding { const char* label; Prompt kind; };
-    const Binding bindings[] = {{"A", Prompt::Cross}, {"B", Prompt::Circle}, {"X", Prompt::Square},
+    struct KeyField { const char* label; Prompt kind; };
+    const KeyField keys[] = {{"A", Prompt::Cross}, {"B", Prompt::Circle}, {"X", Prompt::Square},
                                 {"Square", Prompt::Square}, {"Y", Prompt::Triangle}};
-    for (const auto& b : bindings) {
+    for (const auto& b : keys) {
         for (Field field : {Field::Key, Field::Card}) {
             Painter p;
             CHECK(render(p, field, str(b.label), true, true, 5.5, 2, 140, 12) == 11);
@@ -261,16 +262,72 @@ void controls() {
     ++raw[index(0x4000)];
     CHECK(l.count(0x1000,counter)==before[8]+2 && l.count(0x4000,counter)==before[10]);
 }
-void placement() {
-    namespace gn=grav::v201;
+// Build a mock image from the reviewed entries. The optional reference.py
+// check separately confirms them against either original DLL on disk.
+void identify(const Profile& profile)
+{
+    const bool is210=&profile==&v210::profile;
+    const auto& other=is210?v201::profile:v210::profile;
+    const char* hash=is210 ?
+        "84985ACF0C215E5E5E78D1730CF0AFADAA2838084B4B9E8B942F2503A4568C2B" :
+        "4EA186DA690AE53D3A1CAE02BDF7E30B3801E3275D843F381BC32B97E7F08012";
+    CHECK(profile.versionValue==(is210 ? 0x02010000u : 0x02000010u));
+    CHECK(profile.fileSize==(is210 ? 0x24E600u : 0x24A200u));
+    CHECK(std::strcmp(profile.version,is210 ? "2.1.0" : "2.0.1")==0);
+    uint8_t digest[32]{};
+    auto nibble=[](char c) { return c>='A' ? c-'A'+10 : c-'0'; };
+    for(size_t i=0;i<32;++i)
+        digest[i]=static_cast<uint8_t>(16*nibble(hash[2*i])+nibble(hash[2*i+1]));
+    CHECK(matchBuild(profile.fileSize,digest)==&profile);
+    CHECK(matchBuild(other.fileSize,digest)==nullptr);
+    CHECK(matchBuild(profile.fileSize-1,digest)==nullptr);
+    CHECK(matchBuild(0,digest)==nullptr);
+    for(auto& b:digest) {
+        b^=1;
+        CHECK(matchBuild(profile.fileSize,digest)==nullptr);
+        b^=1;
+    }
+    std::vector<uint8_t> image(profile.imageSize);
+    for(const auto& f:profile.functions) {
+        CHECK(f.rva+sizeof(f.start)<=image.size());
+        memcpy(image.data()+f.rva,&f.start,sizeof(f.start));
+    }
+    for(const auto& c:profile.calls) {
+        int32_t d=0;
+        CHECK(delta(c.at,c.target,d));
+        CHECK((c.at&0xfffu)<=4091);
+        image[c.at]=c.opcode;
+        memcpy(image.data()+c.at+1,&d,sizeof(d));
+    }
+    CHECK(routesMatch(profile,image.data(),image.size()));
+    CHECK(!routesMatch(other,image.data(),image.size()));
+    CHECK(!routesMatch(profile,image.data(),image.size()-1));
+    CHECK(!routesMatch(profile,nullptr,image.size()));
+    for(const auto& f:profile.functions) {
+        image[f.rva]^=1;
+        CHECK(!routesMatch(profile,image.data(),image.size()));
+        image[f.rva]^=1;
+    }
+    for(const auto& c:profile.calls) {
+        for(size_t i=0;i<5;++i) {
+            image[c.at+i]^=1;
+            CHECK(!routesMatch(profile,image.data(),image.size()));
+            image[c.at+i]^=1;
+        }
+    }
+    CHECK(routesMatch(profile,image.data(),image.size()));
+    std::printf("PASS  GravNav %s | %zu routes | unknown or modified builds rejected\n",profile.version,callCount);
+}
+void placement(const Profile& profile) {
+    namespace gn=grav;
     constexpr uintptr_t module=0x180000000ull;
     uintptr_t dest[gn::Count]{},local[gn::Count]{};
     int32_t disp[gn::callCount]{};
     gn::Relay slots[gn::Count]{};
     for(size_t i=0;i<gn::Count;++i) dest[i]=module+0x500000+i*16;
-    CHECK(gn::plan(module,dest,disp));
+    CHECK(gn::plan(profile,module,dest,disp));
     for(size_t i=0;i<gn::callCount;++i) {
-        const auto& c=gn::calls[i];
+        const auto& c=profile.calls[i];
         CHECK(module+c.at+5+disp[i]==dest[c.route]);
     }
     for(size_t i=0;i<gn::Count;++i) {
@@ -278,12 +335,12 @@ void placement() {
         slots[i].bind(dest[i]);
         CHECK(memcmp(slots[i].jump,"\xff\x25\0\0\0\0",6)==0);
     }
-    CHECK(!gn::plan(module,dest,disp));
+    CHECK(!gn::plan(profile,module,dest,disp));
     for(uintptr_t page:{module+0x70000000ull,module-0x70000000ull}) {
         for(size_t i=0;i<gn::Count;++i) local[i]=page+i*sizeof(gn::Relay);
-        CHECK(gn::plan(module,local,disp));
+        CHECK(gn::plan(profile,module,local,disp));
         for(size_t i=0;i<gn::callCount;++i) {
-            const auto& c=gn::calls[i];
+            const auto& c=profile.calls[i];
             const auto entry=module+c.at+5+disp[i];
             CHECK(entry==local[c.route]);
             uintptr_t end=0;
@@ -293,7 +350,7 @@ void placement() {
     }
 }
 
-void edgeAndSites()
+void edgeAndSites(const Profile& profile)
 {
     CHECK(validTicket(1000, 1000, true));
     CHECK(validTicket(1000, 1100, true));
@@ -301,23 +358,23 @@ void edgeAndSites()
     CHECK(!validTicket(0, 1, true));
     CHECK(!validTicket(1000, 999, true));
     CHECK(!validTicket(1000, 1000, false));
-    namespace gn = grav::v201;
+    namespace gn = grav;
     unsigned counts[gn::Count]{};
-    for (const auto& c : gn::calls) {
-        CHECK(c.route < gn::Count && c.at + 5 < gn::imageSize && c.target < gn::imageSize);
+    for (const auto& c : profile.calls) {
+        CHECK(c.route < gn::Count && c.at + 5 < profile.imageSize && c.target < profile.imageSize);
         ++counts[c.route];
-        const uint32_t target[] = {gn::drawText, gn::drawText, gn::drawText, gn::favLabel, gn::frameInput, gn::takeHold, gn::readDown, gn::readCount, gn::setMask};
+        const uint32_t target[] = {profile.drawText, profile.drawText, profile.drawText, profile.favLabel, profile.frameInput, profile.takeHold, profile.readDown, profile.readCount, profile.setMask};
         CHECK(c.target == target[c.route]);
         bool known = false;
-        for (const auto& f : gn::functions) if (c.target == f.rva && f.start) known = true;
+        for (const auto& f : profile.functions) if (c.target == f.rva && f.start) known = true;
         CHECK(known);
-        for (const auto& other : gn::calls) {
+        for (const auto& other : profile.calls) {
             if (&c != &other) CHECK(c.at + 5 <= other.at || other.at + 5 <= c.at);
         }
         int32_t displacement = 0;
         CHECK(gn::delta(c.at, c.target, displacement));
         uint8_t bytes[5]{c.opcode};
-        CHECK(c.opcode==(c.at==0xDA10D ? 0xE9 : 0xE8));
+        CHECK(c.opcode==(c.at==(profile.versionValue==0x02010000 ? 0xDA9CDu : 0xDA10Du) ? 0xE9 : 0xE8));
         memcpy(bytes + 1, &displacement, sizeof(displacement));
         CHECK(gn::expected(bytes, c));
         bytes[0] ^= 1;
@@ -346,8 +403,11 @@ int main()
     keyFields();
     translatedHints();
     controls();
-    placement();
-    edgeAndSites();
+    for (auto* profile : supported) {
+        placement(*profile);
+        edgeAndSites(*profile);
+        identify(*profile);
+    }
     std::printf("PASS  GravNav controls, capture, prompts, localization, Edge timing and near/far placement (%u assertions)\n", checks);
     return 0;
 }

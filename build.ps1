@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $root = $PSScriptRoot
 $project = 'GravNav_DualSenseCompatibility'
-$marker = 'GravNav DualSense Compatibility v1.0.0'
+$marker = 'GravNav DualSense Compatibility v1.0.1'
 $build = Join-Path $root 'build'
 $stage = Join-Path $root 'dist\SFSE\Plugins'
 $dll = Join-Path $stage "$project.dll"
@@ -41,8 +41,8 @@ function Test-GravNavPatch {
     $bytes = Read-GravNavX64Dll -Path $Path
     $ascii = [Text.Encoding]::ASCII
     $image = $ascii.GetString($bytes)
-    # SFSE PluginVersionData v1, packed patch version 0x01000000, runtime 1.16.244.0.
-    $header = $ascii.GetString([byte[]]@(1,0,0,0,0,0,0,1)) + $project + [char]0
+    # SFSE PluginVersionData v1, packed patch version 0x01000010, runtime 1.16.244.0.
+    $header = $ascii.GetString([byte[]]@(1,0,0,0,16,0,0,1)) + $project + [char]0
     $offset = $image.IndexOf($header, [StringComparison]::Ordinal)
     if ($offset -lt 0 -or $offset -gt ($bytes.Length - 532) -or
         [BitConverter]::ToUInt32($bytes, $offset + 528) -ne 0x01100F40 -or
@@ -51,10 +51,10 @@ function Test-GravNavPatch {
         throw "Expected $marker for Starfield 1.16.244.0."
     }
     $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
-    if ($info.FileVersion -ne '1.0.0.0' -or $info.ProductVersion -ne '1.0.0.0' -or
-        $info.FileVersionRaw -ne [version]'1.0.0.0' -or $info.ProductVersionRaw -ne [version]'1.0.0.0' -or
+    if ($info.FileVersion -ne '1.0.1.0' -or $info.ProductVersion -ne '1.0.1.0' -or
+        $info.FileVersionRaw -ne [version]'1.0.1.0' -or $info.ProductVersionRaw -ne [version]'1.0.1.0' -or
         $info.IsDebug -or $info.IsPreRelease -or $info.OriginalFilename -ne "$project.dll") {
-        throw "Expected release file and product versions 1.0.0.0 at $Path."
+        throw "Expected release file and product versions 1.0.1.0 at $Path."
     }
 }
 
@@ -67,7 +67,7 @@ function Show-GravNavPatch {
         }
         Write-Host 'PASS  Installed patch matches the staged DLL byte for byte.'
     }
-    Write-Host "PASS  $marker | Windows x64 | File/Product 1.0.0.0"
+    Write-Host "PASS  $marker | Windows x64 | File/Product 1.0.1.0"
     Write-Host "DLL     $dll"
     Write-Host "SHA256  $hash"
 }
@@ -75,17 +75,22 @@ function Show-GravNavPatch {
 if ($GravNavDll) {
     $null = Read-GravNavX64Dll -Path $GravNavDll
     $original = (Get-FileHash -LiteralPath $GravNavDll -Algorithm SHA256).Hash
-    if ($original -ne '4EA186DA690AE53D3A1CAE02BDF7E30B3801E3275D843F381BC32B97E7F08012') {
-        throw "Expected the original GravNav 2.0.1 DLL. Found SHA256 $original."
+    $versions = @{
+        '84985ACF0C215E5E5E78D1730CF0AFADAA2838084B4B9E8B942F2503A4568C2B' = '2.1.0'
+        '4EA186DA690AE53D3A1CAE02BDF7E30B3801E3275D843F381BC32B97E7F08012' = '2.0.1'
     }
-    Write-Host 'PASS  Original GravNav 2.0.1 | Windows x64 | SHA256 matched'
+    if (!$versions.ContainsKey($original)) {
+        throw "Expected original GravNav 2.1.0 or 2.0.1. Found SHA256 $original."
+    }
+    Write-Host "PASS  Original GravNav $($versions[$original]) | Windows x64 | SHA256 matched"
 }
 if ($VerifyOnly -or $InstalledDll) {
     Show-GravNavPatch
     return
 }
 
-foreach ($source in 'src\Plugin.cpp','src\Version.rc','tests\tests.cpp') {
+foreach ($source in 'src\Plugin.cpp','src\Version.rc','src\GravNav201.h','src\GravNav210.h',
+                   'src\Profile.h','src\Supported.h','src\Controls.h','src\Render.h','src\Prompts.h','tests\tests.cpp') {
     if (!(Test-Path -LiteralPath (Join-Path $root $source) -PathType Leaf)) {
         throw "Missing $source. Extract the complete project before building."
     }

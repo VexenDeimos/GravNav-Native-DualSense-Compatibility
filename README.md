@@ -1,12 +1,12 @@
 # GravNav – Native DualSense Compatibility
 
-**v1.0.0** by VexenDeimos
+**v1.0.1** by VexenDeimos
 
 Use a DualSense or DualSense Edge to open and navigate [GravNav](https://www.nexusmods.com/starfield/mods/18995) in the cockpit. The patch translates Starfield’s PlayStation button IDs for GravNav and draws PlayStation prompts in its existing panels.
 
 ## Installation
 
-Install the patch as a separate MO2 mod and leave GravNav enabled. The only file to install is `SFSE\Plugins\GravNav_DualSenseCompatibility.dll` under the game’s Data directory. Disable any previous test copy. The patch leaves GravNav’s files and settings intact. To uninstall, disable the compatibility mod.
+Install the patch as a separate MO2 mod and leave GravNav enabled. The only file to install is `SFSE\Plugins\GravNav_DualSenseCompatibility.dll` under the game’s Data directory. When updating from v1.0.0, replace the previous compatibility DLL. Keep only one copy active. The patch leaves GravNav’s files and settings intact. To uninstall, disable the compatibility mod.
 
 | Connection | Setup |
 | --- | --- |
@@ -14,7 +14,11 @@ Install the patch as a separate MO2 mod and leave GravNav enabled. The only file
 | Bluetooth | Enable [Starfield Advanced DualSense (SAD)](https://www.nexusmods.com/starfield/mods/18264) for Bluetooth controller events. |
 | Optional Edge shortcut | SAD v1.0.1 or a compatible version with the Companion API |
 
-This build targets the original GravNav 2.0.1 DLL and Starfield 1.16.244.0 with SFSE on Windows x64. The compatibility check includes the original DLL’s hash. A different build of GravNav may require an updated patch.
+## Supported releases
+
+This DLL supports **GravNav 2.1 (2.1.0) and 2.0.1** on Starfield 1.16.244.0 with SFSE on Windows x64. The patch checks the original GravNav DLL’s SHA256, version, and loaded input and drawing routines before enabling support. It stays inactive on an unknown build.
+
+The same controls and saved Edge shortcut work with either version. GravNav manages its own settings, including the new travel options in 2.1. No changes to SAD or GravNav.ini are needed for this patch.
 
 ## Cockpit controls
 
@@ -38,7 +42,7 @@ Open **SAD → Edge**, choose an Fn or back button, select **GravNav → Toggle 
 
 ## Troubleshooting
 
-Check `Documents\My Games\Starfield\SFSE\Logs\GravNav_DualSenseCompatibility.log` for `v1.0.0` and `READY`. A nearby relay is normal when Windows loads the two DLLs far apart. If SAD is disabled, the Edge shortcut will be unavailable and physical controls will stay enabled.
+Check `Documents\My Games\Starfield\SFSE\Logs\GravNav_DualSenseCompatibility.log` for `v1.0.1` and `READY`. The log identifies the original mod as `READY | GravNav 2.1.0` or `READY | GravNav 2.0.1`. A nearby relay is normal when Windows loads the two DLLs far apart. If SAD is disabled, the Edge shortcut will be unavailable and physical controls will stay enabled.
 
 On default settings, a successful R3 hold logs `logical 0x0080 -> native 0x0004`. If the plugin stays inactive or controls do not respond, include both the compatibility log and `GravNav.log` with the connection type. Localized prompts with a missing or ambiguous button token retain the original wording.
 
@@ -59,6 +63,14 @@ For an optional read-only inspection of both binaries, run Python 3 from the pro
 
 ```powershell
 python .\tests\reference.py 'C:\path\to\GravNav.dll' '.\dist\SFSE\Plugins\GravNav_DualSenseCompatibility.dll'
+```
+
+The Windows build uses MSVC. The optional cross-build below uses Zig 0.13.0 from a Linux shell in the project directory. The release DLL uses the same source and Windows version resources in both cases.
+
+```bash
+mkdir -p dist/SFSE/Plugins build
+zig rc /fo build/Version.res -- src/Version.rc
+zig cc -target x86_64-windows-gnu -std=c++17 -fno-rtti -fno-exceptions -fno-sanitize=all -O2 -s -DNDEBUG -Wall -Wextra -Werror -U_WIN32_WINNT -D_WIN32_WINNT=0x0A00 -D_CRT_SECURE_NO_WARNINGS -shared src/Plugin.cpp build/Version.res -lbcrypt -lshell32 -luser32 -lkernel32 -o dist/SFSE/Plugins/GravNav_DualSenseCompatibility.dll
 ```
 
 ## Credits
